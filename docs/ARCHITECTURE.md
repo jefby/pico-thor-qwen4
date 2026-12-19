@@ -77,7 +77,63 @@ Makefile                   # nvcc 编译，gencode compute_110a
 
 ## 3. 推理流程
 
-### 3.1 请求入口
+### 3.0 总览流程图
+
+```mermaid
+flowchart TB
+    subgraph HTTP["HTTP/SSE 服务层"]
+        A["客户端请求 (OpenAI / Agent 协议)"] --> B["http_server.cpp 路由 + 鉴权"]
+        B --> C["qwen4_chat.cpp: ChatML 组装 + tokenize + vision prep"]
+    end
+    C --> D["pico_engine_runner.cu: 分配 slot / 创建 session"]
+
+    subgraph PREFILL["1. Prefill (分块前向)"]
+        D --> E["chunk0 = 2048 tok → dense 路径"]
+        E --> F["chunk1+ = 4096 tok → sparse (QSA) 路径"]
+        G["PLE n-gram 磁盘预取 (CPU 线程, 双缓冲)\n重叠于 GPU 计算"]
+        E -.重叠.-> G
+        G -.H2D.-> F
+        F --> H["最后一块 compute_logits → 采样 first_token"]
+        F -.仅最后 2048 tok 滑窗.-> I["DFlash2 ctx KV 物化"]
+    end
+
+    H --> J["slot.pending_token = first_token"]
+    J --> K{DFlash2 启用?}
+
+    subgraph DECODE1["2a. 普通 decode (no-dflash)"]
+        K -->|否| L["CUDA Graph: 1 token forward"]
+        L --> M["H2D 取 token → 下一轮"]
+    end
+
+    subgraph DECODE2["2b. DFlash2 投机 decode"]
+        K -->|是| N["kick_tree_draft\nDFlash2 drafter (5 层滑窗 + conv)\n每步 lm_head top-16 候选 → DDTree"]
+        N --> O["P2: 后缀自动机 + 接受模型\n融合高频后缀进树 (N≤16, 深度≤15)"]
+        O --> P["P3: pick_dynamic_tree_width\n按历史 AL 裁剪树宽"]
+        P --> Q["target 模型一次 forward 验证整棵树\n(tree_N 个 token, batched)"]
+        Q --> R["walk_ddtree_accept: 沿树最长匹配\n接受 n_accept + bonus_tok"]
+        R --> S["commit: PLE conv_state 按 n_accept 恢复\nDFlash2 KV ring 更新"]
+        S --> T{"stop / max_tokens /\ncontext 满?"]}
+        T -->|否| N
+        T -->|是| U["完成"]
+    end
+
+    L --> T
+    U --> V["on_token 回调 → SSE 流式返回"]
+
+    subgraph CONC["多 slot 并发 (continuous batching)"]
+        W["step_mixed_batch(prefills, decs)"] --> X["每个 prefill session 每次推一个 chunk"]
+        W --> Y["decs: 按 ema_al 自适应 blk (1/4/8)"]
+    end
+    D -.并发调度.-> W
+
+    subgraph CACHE["缓存"]
+        V --> Z["prefix cache 命中 → 跳过对应 prefill chunk"]
+        Z -.可选.-> AA["L2 RAM cache: 长前缀 KV offload"]
+    end
+    D --> Z
+```
+
+### 3.2 请求入口
 
 ```
 HTTP/SSE 请求
@@ -88,14 +144,14 @@ HTTP/SSE 请求
   → Engine::run_concurrent_batch()  (多 slot 并发)
 ```
 
-### 3.2 Prefill（分块前向）
+### 3.3 Prefill（分块前向）
 
 1. Prompt 分块：**chunk0 = 2048 token 走 dense 路径**（全注意力），**chunk1+ = 4096 token 走 sparse 路径**（QSA）——sparse 路径减半权重读取与 MoE 启动。
 2. **PLE 磁盘预取重叠**：PLE 权重不在显存，按 n-gram 从磁盘查表。当前 chunk 的 GPU 计算进行时，CPU 线程并行查下一个 chunk 到 pinned buffer（双缓冲）；Layer-0 的 GPU 命令在 Layer-1 前才 join，实现全重叠。
 3. **DFlash2 context KV**：只对最后 2048 token 滑窗物化 drafter 用 KV（`df2_materialize_ctx_kv`），前缀不占显存。
 4. 最后一块才 `compute_logits=true`，采样出 **第一个 token** 作为 `pending_token`。
 
-### 3.3 Decode
+### 3.4 Decode
 
 #### 普通模式（`--no-dflash`）
 
@@ -127,7 +183,7 @@ HTTP/SSE 请求
 
 **AL（acceptance length）** = 每步平均接受的 token 数，目标 4-8。`ema_al` 维护每 session 的 EMA 接受率，用于自适应选择 block 大小。
 
-### 3.4 DDTree（Draft Decision Tree）
+### 3.5 DDTree（Draft Decision Tree）
 
 候选 token 的组织结构（`DfTreePack`，每 slot 160 字节）：
 
@@ -142,7 +198,7 @@ node i: tok / parent / depth (≤15) / node_prob (= exp(Σ logp 沿父链))
 
 **循环层状态处理**：GDN 和 PLE 的状态取决于父链，`fill_tree_topology_meta` 为每个节点预计算 tap 索引（`walk_back` 沿父链走 0..3 步 / 0,3,6,9 步），verify 时各节点取自己祖先的正确 recurrent state。
 
-### 3.5 并发调度（continuous batching）
+### 3.6 并发调度（continuous batching）
 
 ```
 step_mixed_batch(prefills, decs):
@@ -156,7 +212,7 @@ step_mixed_batch(prefills, decs):
 
 `PICO_MIXED_BATCH=0` 可回退到非混合模式（prefill 与 decode 串行）。
 
-### 3.6 缓存
+### 3.7 缓存
 
 | 缓存 | 说明 |
 |---|---|
@@ -165,7 +221,7 @@ step_mixed_batch(prefills, decs):
 | PLE 磁盘缓存 | 128 shard × 1250028 行 n-gram 表，`warm_cache_roots` 预热 |
 | Vision buffer | 仅 prefill 期间驻留，prefill 结束后释放（decode VRAM 为 0） |
 
-### 3.7 采样与护栏
+### 3.8 采样与护栏
 
 - `sample_one_from_logits`：支持 greedy / temperature / top-p / top-k
 - **Penalty**：repetition / presence / frequency penalty；`</think>` 边界处重置，防止抑制工具调用中的 verbatim 拷贝
