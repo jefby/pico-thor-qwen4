@@ -112,7 +112,7 @@ flowchart TB
         P --> Q["target 模型一次 forward 验证整棵树\n(tree_N 个 token, batched)"]
         Q --> R["walk_ddtree_accept: 沿树最长匹配\n接受 n_accept + bonus_tok"]
         R --> S["commit: PLE conv_state 按 n_accept 恢复\nDFlash2 KV ring 更新"]
-        S --> T{"stop / max_tokens /\ncontext 满?"]}
+        S --> T{stop / max_tokens / context 满?}
         T -->|否| N
         T -->|是| U["完成"]
     end
