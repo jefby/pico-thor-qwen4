@@ -1,3 +1,4 @@
+// Unified Single-Port (:8000) HTTP/SSE Web Console, Benchmark Runner & Multi-Protocol Agent Gateway.
 #include "http_server.hpp"
 #include "vision_prep.hpp"
 
@@ -2363,6 +2364,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
         float temperature = 0.0f;
         float presence_penalty = 0.0f;
         bool thinking = false;
+        std::string thinking_level = "off";  // "off" | "low" | "high" | "xhigh"
         int32_t start_ctx = 0;
         bool flush_cache = true;
         std::vector<int32_t> sizes;
@@ -2399,7 +2401,17 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
         spec.temperature = std::clamp(opt_float(body, "temperature", 0.0f), 0.0f, 2.0f);
         const float def_pres = (spec.temperature > 0.0f) ? static_cast<float>(default_presence_penalty()) : 0.0f;
         spec.presence_penalty = opt_float(body, "presence_penalty", def_pres);
-        spec.thinking = opt_bool(body, "thinking", false);
+        spec.thinking_level = opt_str(body, "thinking_level", "");
+        for (char& ch : spec.thinking_level) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (spec.thinking_level == "off" || spec.thinking_level == "low" ||
+            spec.thinking_level == "high" || spec.thinking_level == "xhigh") {
+            spec.thinking = (spec.thinking_level != "off");
+        } else {
+            spec.thinking = opt_bool(body, "thinking", false);
+            spec.thinking_level = spec.thinking ? "high" : "off";
+        }
         int32_t raw_ctx = opt_int(body, "start_ctx", 0);
         spec.start_ctx = (raw_ctx > 0) ? std::clamp<int32_t>(raw_ctx, 256, std::max<int32_t>(256, max_ctx - 1024)) : 0;
         spec.flush_cache = opt_bool(body, "flush_cache", true);
@@ -2479,7 +2491,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                 ChatEncodeOptions opts;
                 opts.add_generation_prompt = true;
                 opts.enable_thinking = thinking;
-                opts.reasoning_effort = thinking ? "high" : "off";
+                opts.reasoning_effort = thinking ? (spec.thinking_level != "off" ? spec.thinking_level : "high") : "off";
                 opts.preserve_thinking = true;
                 Qwen4ChatEncoder enc(self.tok_);
                 ojson msgs = ojson::array({ojson{{"role", "user"}, {"content", content}}});
@@ -2828,12 +2840,12 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                     int ok_cnt = 0;
                     int fail_cnt = 0;
                     int64_t total_comp = 0;
+                    int64_t total_dec_toks = 0;
                     int64_t total_steps = 0;
-                    double sum_stream_tps = 0.0;
+                    double sum_dec_s = 0.0;
                     double sum_ttft_ms = 0.0;
                     double sum_prompt = 0.0;
                     double sum_cached = 0.0;
-                    double first_ok_tps = 0.0;
                     bool have_bounds = false;
                     Clock::time_point min_first{};
                     Clock::time_point max_end{};
@@ -2842,17 +2854,18 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                     for (const auto& o : outcomes) {
                         if (o.ok) {
                             const int32_t comp = o.stats.completion_tokens > 0 ? o.stats.completion_tokens : o.streamed_toks;
+                            const int32_t dec_toks = std::max<int32_t>(0, comp - 1);
                             const double ttft_ms = std::chrono::duration<double, std::milli>(o.t_first - o.t_submit).count();
                             const double dec_ms = (o.stats.decode_ms > 0.0)
                                 ? o.stats.decode_ms
                                 : std::max(1.0, std::chrono::duration<double, std::milli>(o.t_end - o.t_first).count());
-                            const double dec_tps = (comp > 1) ? (static_cast<double>(comp - 1) / (dec_ms / 1000.0)) : 0.0;
+                            const double ds = dec_ms / 1000.0;
 
-                            if (ok_cnt == 0) first_ok_tps = dec_tps;
                             ok_cnt += 1;
                             total_comp += comp;
+                            total_dec_toks += dec_toks;
                             total_steps += o.stats.verify_steps;
-                            sum_stream_tps += dec_tps;
+                            if (ds > 0.0 && dec_toks > 0) sum_dec_s += ds;
                             sum_ttft_ms += ttft_ms;
                             sum_prompt += static_cast<double>(o.stats.prompt_tokens);
                             sum_cached += static_cast<double>(o.stats.cached_tokens);
@@ -2875,9 +2888,13 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                     const int next_pct = static_cast<int>(((wi + 1) * 100) / total_waves);
                     ojson res_obj;
                     if (ok_cnt > 0) {
-                        const double wall_dec_s = std::max(0.05, std::chrono::duration<double>(max_end - min_first).count());
-                        const double agg_tps = (c == 1 && ok_cnt == 1) ? first_ok_tps : (static_cast<double>(total_comp) / wall_dec_s);
-                        const double mean_tps = sum_stream_tps / ok_cnt;
+                        const double wall_dec_s = std::max(0.001, std::chrono::duration<double>(max_end - min_first).count());
+                        const double mean_tps = (sum_dec_s > 0.001 && total_dec_toks > 0)
+                            ? (static_cast<double>(total_dec_toks) / sum_dec_s)
+                            : 0.0;
+                        const double agg_tps = (c == 1 && ok_cnt == 1)
+                            ? mean_tps
+                            : ((wall_dec_s > 0.001 && total_dec_toks > 0) ? (static_cast<double>(total_dec_toks) / wall_dec_s) : 0.0);
                         const double mean_ttft = sum_ttft_ms / ok_cnt;
                         const double al = (total_steps > 0) ? (static_cast<double>(total_comp) / static_cast<double>(total_steps)) : 0.0;
                         const int32_t ctx_toks = static_cast<int32_t>(std::llround(sum_prompt / ok_cnt));
@@ -2979,7 +2996,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                     gr.api = "bench";
                     gr.path = "/api/bench:prefill";
                     gr.prompt_ids = std::move(pids);
-                    gr.max_tokens = 4;
+                    gr.max_tokens = 1;
                     gr.temperature = 0.0f;
                     gr.top_p = 0.95f;
                     gr.top_k = 20;
@@ -3009,14 +3026,13 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
                         const int32_t ct = o.stats.cached_tokens;
                         const int32_t computed = std::max<int32_t>(0, pt - ct);
                         const double ttft_ms = std::chrono::duration<double, std::milli>(o.t_first - o.t_submit).count();
-                        const double pf_ms = (o.stats.prefill_ms > 0.0) ? o.stats.prefill_ms : ttft_ms;
-                        const double pf_tps = (computed > 0 && pf_ms > 0.0) ? (static_cast<double>(computed) / (pf_ms / 1000.0)) : 0.0;
+                        const double pf_tps = (computed > 0 && ttft_ms > 0.0) ? (static_cast<double>(computed) / (ttft_ms / 1000.0)) : 0.0;
                         res_obj = ojson{
                             {"targetTokens", sz},
                             {"promptTokens", pt},
                             {"cachedTokens", ct},
                             {"ttftMs", std::round(ttft_ms * 10.0) / 10.0},
-                            {"promptMs", std::round(pf_ms * 10.0) / 10.0},
+                            {"promptMs", std::round(ttft_ms * 10.0) / 10.0},
                             {"prefillTps", std::round(pf_tps * 10.0) / 10.0},
                             {"progressPct", next_pct},
                             {"error", nullptr},
@@ -3771,7 +3787,7 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
 
     svr.Get("/api/extra/version", [&self](const httplib::Request&, httplib::Response& res) {
         auto info = self.runner_.info();
-        send_json(res, 200, ojson{{"version", info.version}, {"commit", info.commit}, {"engine", "pico-thor-qwen4"}});
+        send_json(res, 200, ojson{{"version", info.version}, {"commit", info.commit}, {"engine", "pico-thor"}});
     });
 
     svr.Get("/api/state/stream", [this, &self](const httplib::Request& req, httplib::Response& res) {
@@ -3895,10 +3911,10 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
         return ojson{
             {"id", id},
             {"display_name", id},
-            {"description", "Qwen4-35B-A3B-NVFP4 on NVIDIA DRIVE Thor (pico-thor-qwen4, 262K ctx, tools, vision, reasoning)"},
+            {"description", "Qwen4-35B-A3B-NVFP4 on NVIDIA DRIVE Thor (pico-thor, 262K ctx, tools, vision, reasoning)"},
             {"object", "model"},
             {"created", 1740000000},
-            {"owned_by", "pico-thor-qwen4"},
+            {"owned_by", "pico-thor"},
             {"max_model_len", info.max_context},
             {"root", info.model_dir},
             {"capabilities", ojson{
