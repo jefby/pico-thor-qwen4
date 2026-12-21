@@ -182,7 +182,7 @@ wire_api = "chat"
 
 ## Engine 2: `Muse-Glimmer-1.5-30B-NVFP4` Architecture & Thor `sm_110a` Benchmarks
 
-`pico-muse` (`muse/`) is a custom `sm_110a` PTX engine purpose-built for Meta's 30B Dense `Muse-Glimmer-1.5-30B-NVFP4` (`52L`, `hidden=5120`, `inter=17408`, GQA `32Q/2KV × head_dim=256`, `39` SWA-2048 + `13` Full GQA layers, `o200k` 201K vocab) + `5L DFlash-2` assistant, compiled with **`0 bytes spill stores/loads` across every kernel**:
+`pico-muse` (`muse/`) is a custom `sm_110a` PTX engine purpose-built for Meta's 30B Dense `Muse-Glimmer-1.5-30B-NVFP4` (`52L`, `hidden=6656`, `inter=19968`, GQA `32Q/2KV × head_dim=128`, `39` SWA-2048 + `13` Full NoPE layers, `o200k` 202K vocab) + `5L DFlash-2` assistant, compiled with **`0 bytes spill stores/loads` across every kernel**:
 
 1. **`1M (1,048,576)` 100% Lossless BF16 KV Pool + `8.79 GiB` Memoized BF16 Prefill Cache**: Fits a true **`1M`-token 100% BF16 KV pool in `13.19 GiB`** alongside an `8.79 GiB` memoized BF16 prefill weight cache (`41.10 / 48.57 GiB` used, `7.5 GiB` free). `Wave-5b` `o_proj` hits **`109.05 TFLOPS` (`99.44%` of silicon BF16 peak)** and `mlp_down` hits **`381.8 TFLOPS` (`87.0%` of NVFP4 peak)** (`+60% ~ +82.5%` cold prefill speedup).
 2. **`0-Bit Pairwise-DDTree + Online Suffix Automaton (SAM)` + Dynamic `B=16/32/48` CUDA Graphs**: `11 µs` GPU transition matrix (`df_pw=10.99ms`, `tree16=64.85ms`, **100% bit-exact** greedy parity vs `M=1`). Live `158K`-context multi-turn coding-agent sessions achieve **`91.8%` KV cache hit rate** and **`132–165+ tok/s`** tool-call decode.

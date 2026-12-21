@@ -184,7 +184,7 @@ wire_api = "chat"
 
 ## 引擎二：`Muse-Glimmer-1.5-30B-NVFP4` 架构突破与 Thor `sm_110a` 实测性能
 
-`pico-muse`（`muse/`）针对 Meta `Muse-Glimmer-1.5-30B-NVFP4`（52 层全稠密 30B，`hidden=5120`，`inter=17408`，GQA `32Q/2KV × head_dim=256`，`39` 层 SWA-2048 局部窗口 + `13` 层全局注意力，`o200k` 20 万词表）与 `5L DFlash-2` 草稿器做了全栈 `sm_110a` 原生 PTX 重构，**全核 `0` 寄存器溢出（`0 bytes spill stores/loads`）**：
+`pico-muse`（`muse/`）针对 Meta `Muse-Glimmer-1.5-30B-NVFP4`（52 层全稠密 30B，`hidden=6656`，`inter=19968`，GQA `32Q/2KV × head_dim=128`，`39` 层 SWA-2048 局部窗口 + `13` 层 Full NoPE 全局注意力，`o200k` 202K 词表）与 `5L DFlash-2` 草稿器做了全栈 `sm_110a` 原生 PTX 重构，**全核 `0` 寄存器溢出（`0 bytes spill stores/loads`）**：
 
 1. **`1M（1,048,576）` 100% 无损 BF16 KV 池 + `8.79 GiB` 记忆化 BF16 Prefill 权重缓存**：利用 `39` 层 SWA 环形槽与 `13` 层全长 KV 精确布局，仅用 **`13.19 GiB`** 即可装下完整 **`1M` 上下文纯 BF16 KV**（零 FP8 KV 量化），同时常驻反量化 BF16 `qkvg_proj / o_proj / dflash` 预填充权重（总占用 `41.10 / 48.57 GiB`，余 `7.5 GiB`），使 `Wave-5b` `o_proj` 实测达 **`109.05 TFLOPS`（硅片 BF16 峰值的 `99.44%`）**、`mlp_down` 达 **`381.8 TFLOPS`（NVFP4 峰值 `87.0%`）**，冷 Prefill 提速 **`+60% ~ +82.5%`**。
 2. **`0-Bit Pairwise-DDTree + 在线后缀自动机（SAM）` + 动态 `B=16/32/48` CUDA Graph**：GPU `11 µs` 算出 `15×16×16` DFlash-2 转移矩阵（`df_pw=10.99ms`，`tree16=64.85ms`），贪心输出与 `M=1` **100% 逐位一致**，多轮 Agent / 工具调用流冲上 **`133–165+ tok/s`（`AL 11.5–12.7`，真实 `158K` 超长会话验证 `91.8%` 缓存命中与 `132.3 tok/s` 工具流解码）**。
