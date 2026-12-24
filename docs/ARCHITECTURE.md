@@ -295,7 +295,9 @@ Meta Muse-Glimmer-1.5-30B-NVFP4，52 层全稠密（无 MoE）。常量（`muse/
 - 权重格式：NVFP4（`e2m1` codes × `e4m3` scales × FP32 scale2）；Attention 路径 W4A16（M=1 GEMV / M≤64 mma split-K，预填充大 M 走 tcgen05 W4A4 或精确 BF16 缓存），MLP 路径 W4A4（`w4a4_mlp_` 默认开启）
 - KV Cache：**100% BF16**（零量化损失）
   - SWA: `[39, 4096, 2, 128]` 环形缓冲（cap 4096 > 2048+16，避免被拒 DFlash 写入覆盖活跃槽）
-  - Full: `[13, max_ctx, 2, 128]` 线性缓冲（1M 上下文约 13 GiB）
+  - Full: `[13, max_ctx, 2, 128]` 线性缓冲（仅 Full 层随上下文线性增长）
+  - 总 KV（含 SWA + DFlash）：`1M ≈ 13.19 GiB` / `512K ≈ 6.69 GiB` / `262K ≈ 3.39 GiB`
+  - 引擎总显存（含 8.79 GiB BF16 预填充缓存）：`1M ≈ 41.10 GiB` / `512K ≈ 34.60 GiB` / `262K ≈ 31.30 GiB`
 - 工作区 `kMaxChunk = 4096`（prefill 默认分块，`MUSE_PREFILL_CHUNK` 可调）
 
 ### 前向顺序（每层）

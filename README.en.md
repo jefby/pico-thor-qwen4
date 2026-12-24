@@ -269,6 +269,7 @@ When running `pico-qwen4`, open `http://<thor-ip>:8000/` directly in your browse
 | **Qwen4 Multi-Agent** | **`6 × 262K`** | **`24576`** | **`48.00 GiB`** | **`42.56 GiB`** | **`5.44 GiB`** | Optional `--kv-ram-cache-gb 3.0` L2 RAM cache |
 | **Qwen4 Max Concurrency** | `8 × 262K` | `24576` | `48.00 GiB` | `47.41 GiB` | `0.59 GiB` | `2.1M` total KV pool |
 | **Muse Full `1M` (Default)** | **`1 × 1M (1,048,576)`** | **`24870`** | **`48.57 GiB`** | **`41.10 GiB`** | **`7.48 GiB`** | **100% BF16 KV (`13.19G`)** + `8.79G` BF16 prefill cache |
+| **Muse `512K`** | `1 × 512K (524,288)` | `20480` | `40.00 GiB` | `34.60 GiB` | `5.40 GiB` | 100% BF16 KV (`6.69G`) + `8.79G` BF16 prefill cache |
 | **Muse Compact** | `1 × 262K` | `18432` | `36.00 GiB` | `31.30 GiB` | `4.70 GiB` | 100% BF16 KV (`3.39G`) + `8.79G` BF16 prefill cache |
 
 </details>
